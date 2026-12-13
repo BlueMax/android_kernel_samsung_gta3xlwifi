@@ -1352,6 +1352,28 @@ static void sec_bat_set_charging_status(struct sec_battery_info *battery,
 	battery->status = status;
 }
 
+/* gta3xlwifi charge hold (LineageOS Charging control through hmt_ta_charge = 0): the
+ * charger keeps powering the system (CHARGING_OFF, buck on) while the battery rests.
+ */
+static bool sec_bat_charge_hold_active(struct sec_battery_info *battery)
+{
+	return (battery->current_event & SEC_BAT_CURRENT_EVENT_CHARGE_DISABLE) &&
+		(battery->cable_type != SEC_BATTERY_CABLE_NONE) &&
+		(battery->cable_type != SEC_BATTERY_CABLE_OTG) &&
+		(battery->cable_type != SEC_BATTERY_CABLE_HMT_CONNECTED);
+}
+
+/* Report a held battery as NOT_CHARGING instead of CHARGING. Below 100 % only: at 100 %
+ * sec_bat_set_charging_status() would set CHARGE_FULL and recalibrate the fuel gauge.
+ */
+static void sec_bat_charge_hold_status(struct sec_battery_info *battery)
+{
+	if (sec_bat_charge_hold_active(battery) &&
+		(battery->status == POWER_SUPPLY_STATUS_CHARGING) &&
+		(battery->capacity < 100))
+		sec_bat_set_charging_status(battery, POWER_SUPPLY_STATUS_NOT_CHARGING);
+}
+
 static bool sec_bat_battery_cable_check(struct sec_battery_info *battery)
 {
 	if (!sec_bat_check(battery)) {
@@ -2298,8 +2320,21 @@ static bool sec_bat_temperature_check(
 				POWER_SUPPLY_PROP_VOLTAGE_MAX, val);
 		sec_bat_set_swelling_float_voltage(battery, val.intval);
 	} else {
-		/* if recovered from not charging */
 		if ((battery->health == POWER_SUPPLY_HEALTH_GOOD) &&
+			(battery->status == POWER_SUPPLY_STATUS_NOT_CHARGING) &&
+			sec_bat_charge_hold_active(battery)) {
+			/* charge hold: keep NOT_CHARGING; after an over-temperature
+			 * episode turn the buck on again (CHARGING becomes CHARGING_OFF
+			 * while CHARGE_DISABLE is set).
+			 */
+			if (battery->is_abnormal_temp) {
+				battery->is_abnormal_temp = false;
+				dev_info(battery->dev,
+					"%s: Safe Temperature, charge hold\n", __func__);
+				sec_bat_set_charge(battery, SEC_BAT_CHG_MODE_CHARGING);
+			}
+		/* if recovered from not charging */
+		} else if ((battery->health == POWER_SUPPLY_HEALTH_GOOD) &&
 			(battery->status ==
 			 POWER_SUPPLY_STATUS_NOT_CHARGING)) {
 			battery->is_abnormal_temp = false;
@@ -4019,6 +4054,8 @@ skip_current_monitor:
 			sec_bat_set_charge(battery, SEC_BAT_CHG_MODE_CHARGING);
 		}
 	}
+	/* gta3xlwifi charge hold: re-assert NOT_CHARGING after every pass */
+	sec_bat_charge_hold_status(battery);
 	power_supply_changed(battery->psy_bat);
 
 skip_monitor:
@@ -6048,15 +6085,33 @@ ssize_t sec_bat_store_attrs(
 			if (x && (battery->cable_type != SEC_BATTERY_CABLE_NONE)
 				&& (battery->cable_type != SEC_BATTERY_CABLE_OTG)) {
 				sec_bat_set_current_event(battery, 0, SEC_BAT_CURRENT_EVENT_CHARGE_DISABLE);
+				/* charge hold released: report charging again */
+				if ((battery->status == POWER_SUPPLY_STATUS_NOT_CHARGING) &&
+					(battery->health == POWER_SUPPLY_HEALTH_GOOD)) {
+					battery->is_abnormal_temp = false;
+					sec_bat_set_charging_status(battery,
+							POWER_SUPPLY_STATUS_CHARGING);
+				}
 				/* No charging when FULL & NONE */
 				if (!((battery->status == POWER_SUPPLY_STATUS_FULL) &&
 					(battery->charging_mode == SEC_BATTERY_CHARGING_NONE))) {
 					sec_bat_set_charge(battery, SEC_BAT_CHG_MODE_CHARGING);
 				}
-			} else if (!x) {
+				wake_lock(&battery->monitor_wake_lock);
+				queue_delayed_work(battery->monitor_wqueue,
+						&battery->monitor_work, 0);
+			} else if (!x && (battery->cable_type != SEC_BATTERY_CABLE_NONE)
+				&& (battery->cable_type != SEC_BATTERY_CABLE_OTG)) {
+				/* charge hold only with a charger present, so it can never
+				 * stay armed for the next plug-in (detach clears it).
+				 */
 				sec_bat_set_current_event(battery, SEC_BAT_CURRENT_EVENT_CHARGE_DISABLE,
 						SEC_BAT_CURRENT_EVENT_CHARGE_DISABLE);
 				sec_bat_set_charge(battery, SEC_BAT_CHG_MODE_CHARGING_OFF);
+				sec_bat_charge_hold_status(battery);
+				wake_lock(&battery->monitor_wake_lock);
+				queue_delayed_work(battery->monitor_wqueue,
+						&battery->monitor_work, 0);
 			} else {
 				dev_info(battery->dev,
 						"%s: Wrong HMT control\n", __func__);
