@@ -31,6 +31,7 @@
 #include <linux/cpumask.h>
 
 #include <linux/netfilter_ipv6/ip6_tables.h>
+#include <net/gta3xlwifi_socket_tables.h>
 #include <linux/netfilter/x_tables.h>
 #include <net/netfilter/nf_log.h>
 #include "../../netfilter/xt_repldata.h"
@@ -1212,11 +1213,15 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
 	     struct xt_table_info *newinfo, unsigned int num_counters,
 	     void __user *counters_ptr)
 {
-	int ret;
+	int ret, socket_lease = 0;
 	struct xt_table *t;
 	struct xt_table_info *oldinfo;
 	struct xt_counters *counters;
 	struct ip6t_entry *iter;
+
+	ret = gta3xlwifi_socket_rules6(name, newinfo);
+	if (ret)
+		return ret;
 
 	ret = 0;
 	counters = vzalloc(num_counters * sizeof(struct xt_counters));
@@ -1240,6 +1245,12 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
 		goto put_module;
 	}
 
+	socket_lease = gta3xlwifi_socket_update_begin(name);
+	if (socket_lease < 0) {
+		ret = socket_lease;
+		socket_lease = 0;
+		goto put_module;
+	}
 	oldinfo = xt_replace_table(t, num_counters, newinfo, &ret);
 	if (!oldinfo)
 		goto put_module;
@@ -1268,11 +1279,13 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
 		net_warn_ratelimited("ip6tables: counters copy to user failed while replacing table\n");
 	}
 	vfree(counters);
+	gta3xlwifi_socket_update_end(socket_lease);
 	xt_table_unlock(t);
 	return ret;
 
  put_module:
 	module_put(t->me);
+	gta3xlwifi_socket_update_end(socket_lease);
 	xt_table_unlock(t);
  free_newinfo_counters_untrans:
 	vfree(counters);

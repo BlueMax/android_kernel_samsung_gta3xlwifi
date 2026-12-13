@@ -17,6 +17,12 @@
 #include <linux/types.h>
 #include <linux/atomic.h>
 
+/* Only inode marks are mediated by this legacy profile. */
+enum fsnotify_obj_type {
+	FSNOTIFY_OBJ_TYPE_ANY = -1,
+	FSNOTIFY_OBJ_TYPE_INODE,
+};
+
 /*
  * IN_* from inotfy.h lines up EXACTLY with FS_*, this is so we can easily
  * convert between them.  dnotify only needs conversion at watch creation

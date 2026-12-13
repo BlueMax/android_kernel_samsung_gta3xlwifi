@@ -25,6 +25,7 @@
 #include <linux/file.h>
 #include <linux/fs.h> /* struct inode */
 #include <linux/fsnotify_backend.h>
+#include <linux/security.h>
 #include <linux/idr.h>
 #include <linux/init.h> /* fs_initcall */
 #include <linux/inotify.h>
@@ -757,7 +758,11 @@ SYSCALL_DEFINE3(inotify_add_watch, int, fd, const char __user *, pathname,
 	group = f.file->private_data;
 
 	/* create/update an inode mark */
-	ret = inotify_update_watch(group, inode, mask);
+	/* Authorize the actual mark target after stacked-path canonicalization. */
+	ret = security_path_notify(canonical_path, inotify_arg_to_mask(mask),
+				   FSNOTIFY_OBJ_TYPE_INODE);
+	if (!ret)
+		ret = inotify_update_watch(group, inode, mask);
 	path_put(canonical_path);
 fput_and_out:
 	fdput(f);

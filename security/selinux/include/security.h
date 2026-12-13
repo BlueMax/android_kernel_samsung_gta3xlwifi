@@ -73,8 +73,13 @@ extern int selinux_enabled;
 enum {
 	POLICYDB_CAPABILITY_NETPEER,
 	POLICYDB_CAPABILITY_OPENPERM,
-	POLICYDB_CAPABILITY_REDHAT1,
+	POLICYDB_CAPABILITY_EXTSOCKCLASS,
 	POLICYDB_CAPABILITY_ALWAYSNETWORK,
+	/* Bit 4 (cgroup_seclabel) is not implemented on this legacy kernel. */
+	POLICYDB_CAPABILITY_NNP_NOSUID_TRANSITION = 5,
+	/* Requires the real netlink/AVC backports in the legacy capability profile. */
+	POLICYDB_CAPABILITY_NETLINK_XPERM = 9,
+	POLICYDB_CAPABILITY_FUNCTIONFS_SECLABEL = 12,
 	__POLICYDB_CAPABILITY_MAX
 };
 #define POLICYDB_CAPABILITY_MAX (__POLICYDB_CAPABILITY_MAX - 1)
@@ -82,7 +87,11 @@ enum {
 extern int selinux_android_netlink_route;
 extern int selinux_policycap_netpeer;
 extern int selinux_policycap_openperm;
+extern int selinux_policycap_extsockclass;
 extern int selinux_policycap_alwaysnetwork;
+extern int selinux_policycap_nnp_nosuid_transition;
+extern int selinux_policycap_functionfs_seclabel;
+extern int selinux_policycap_netlink_xperm;
 
 /*
  * type_datum properties
@@ -115,8 +124,8 @@ struct av_decision {
 #define XPERMS_AUDITALLOW 2
 #define XPERMS_DONTAUDIT 4
 
-#define security_xperm_set(perms, x) (perms[x >> 5] |= 1 << (x & 0x1f))
-#define security_xperm_test(perms, x) (1 & (perms[x >> 5] >> (x & 0x1f)))
+#define security_xperm_set(perms, x) ((perms)[(x) >> 5] |= 1U << ((x) & 0x1f))
+#define security_xperm_test(perms, x) (1U & ((perms)[(x) >> 5] >> ((x) & 0x1f)))
 struct extended_perms_data {
 	u32 p[8];
 };
@@ -124,6 +133,7 @@ struct extended_perms_data {
 struct extended_perms_decision {
 	u8 used;
 	u8 driver;
+	u8 base_perm;
 	struct extended_perms_data *allowed;
 	struct extended_perms_data *auditallow;
 	struct extended_perms_data *dontaudit;
@@ -131,6 +141,7 @@ struct extended_perms_decision {
 
 struct extended_perms {
 	u16 len;	/* length associated decision chain */
+	u8 base_perms;
 	struct extended_perms_data drivers; /* flag drivers that are used */
 };
 
@@ -148,7 +159,8 @@ void security_compute_av(u32 ssid, u32 tsid,
 			 struct extended_perms *xperms);
 
 void security_compute_xperms_decision(u32 ssid, u32 tsid, u16 tclass,
-			 u8 driver, struct extended_perms_decision *xpermd);
+			 u8 driver, u8 base_perm, struct extended_perms_decision *xpermd,
+			 u32 *seqno);
 
 void security_compute_av_user(u32 ssid, u32 tsid,
 			     u16 tclass, struct av_decision *avd);
@@ -270,8 +282,19 @@ extern struct path selinux_null;
 extern struct vfsmount *selinuxfs_mount;
 extern void selnl_notify_setenforce(int val);
 extern void selnl_notify_policyload(u32 seqno);
-extern int selinux_nlmsg_lookup(u16 sclass, u16 nlmsg_type, u32 *perm);
-extern void selinux_nlmsg_init(void);
+/* One policy generation and lookup mode for a complete netlink skb. */
+struct selinux_netlink_state {
+	u32 seqno;
+	int initialized;
+	int xperm;
+	int route;
+	int alwaysnetwork;
+	int allow_unknown;
+};
+void security_netlink_state(struct selinux_netlink_state *state);
+int security_netlink_state_valid(const struct selinux_netlink_state *state);
+extern int selinux_nlmsg_lookup(u16 sclass, u16 nlmsg_type, u32 *perm,
+			      const struct selinux_netlink_state *state);
 
 #endif /* _SELINUX_SECURITY_H_ */
 

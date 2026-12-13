@@ -1437,6 +1437,48 @@ void sock_lock_init(struct sock *sk)
  * even temporarly, because of RCU lookups. sk_node should also be left as is.
  * We must not copy fields between sk_dontcopy_begin and sk_dontcopy_end
  */
+/* Private identity prerequisite for future A17 receiver-UID policy. This is
+ * NOT a permission check or BPF storage/readiness implementation. Capture the
+ * real UID in init_user_ns, like bpf_get_current_uid_gid's low32 bits, rather
+ * than inode/current sk_uid or fsuid. Kernel-created sockets have no marker.
+ */
+void gta3xlwifi_socket_creator_init(struct sock *sk, bool kernel_socket)
+{
+	sk->sk_gta_creator_uid = 0;
+	sk->sk_gta_creator_valid = false;
+	if (!kernel_socket) {
+		sk->sk_gta_creator_uid = from_kuid(&init_user_ns, current_uid());
+		sk->sk_gta_creator_valid = true;
+	}
+}
+EXPORT_SYMBOL_GPL(gta3xlwifi_socket_creator_init);
+
+/* Unknown, timewait/request, non-inet or unmarked sockets have NO creator
+ * result. Never substitute zero/root/nobody or current mutable sk_uid.
+ * Metadata is initialized before publication and remains immutable until free.
+ */
+bool gta3xlwifi_socket_creator_uid(const struct sock *sk, u32 *uid)
+{
+	if (!sk || !uid || !sk_fullsock(sk))
+		return false;
+	if ((sk->sk_family != AF_INET && sk->sk_family != AF_INET6) ||
+	    !sk->sk_gta_creator_valid)
+		return false;
+	*uid = sk->sk_gta_creator_uid;
+	return true;
+}
+EXPORT_SYMBOL_GPL(gta3xlwifi_socket_creator_uid);
+
+
+/* A17's sk_storage map has no BPF_F_CLONE. A cloned/accepted socket must not
+ * inherit an apparently captured creator from its parent storage.
+ */
+static void gta3xlwifi_socket_creator_clone_reset(struct sock *sk)
+{
+	sk->sk_gta_creator_uid = 0;
+	sk->sk_gta_creator_valid = false;
+}
+
 static void sock_copy(struct sock *nsk, const struct sock *osk)
 {
 #ifdef CONFIG_SECURITY_NETWORK
@@ -1721,6 +1763,7 @@ struct sock *sk_clone_lock(const struct sock *sk, const gfp_t priority)
 		struct sk_filter *filter;
 
 		sock_copy(newsk, sk);
+		gta3xlwifi_socket_creator_clone_reset(newsk);
 
 		newsk->sk_prot_creator = sk->sk_prot;
 

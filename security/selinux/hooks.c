@@ -43,6 +43,8 @@
 #include <linux/syscalls.h>
 #include <linux/dcache.h>
 #include <linux/file.h>
+#include <linux/fsnotify_backend.h>
+#include <linux/perf_event.h>
 #include <linux/fdtable.h>
 #include <linux/namei.h>
 #include <linux/mount.h>
@@ -516,20 +518,37 @@ static int may_context_mount_inode_relabel(u32 sid,
 	return rc;
 }
 
+static int selinux_is_genfs_special_handling(struct super_block *sb)
+{
+	/* Genfs labeling with the existing in-core security xattr path. */
+	return !strcmp(sb->s_type->name, "sysfs") ||
+		!strcmp(sb->s_type->name, "pstore") ||
+		!strcmp(sb->s_type->name, "debugfs") ||
+		!strcmp(sb->s_type->name, "tracefs") ||
+		!strcmp(sb->s_type->name, "rootfs") ||
+		(selinux_policycap_functionfs_seclabel &&
+		 !strcmp(sb->s_type->name, "functionfs"));
+}
+
 static int selinux_is_sblabel_mnt(struct super_block *sb)
 {
 	struct superblock_security_struct *sbsec = sb->s_security;
 
-	return sbsec->behavior == SECURITY_FS_USE_XATTR ||
-		sbsec->behavior == SECURITY_FS_USE_TRANS ||
-		sbsec->behavior == SECURITY_FS_USE_TASK ||
-		sbsec->behavior == SECURITY_FS_USE_NATIVE ||
-		/* Special handling. Genfs but also in-core setxattr handler */
-		!strcmp(sb->s_type->name, "sysfs") ||
-		!strcmp(sb->s_type->name, "pstore") ||
-		!strcmp(sb->s_type->name, "debugfs") ||
-		!strcmp(sb->s_type->name, "tracefs") ||
-		!strcmp(sb->s_type->name, "rootfs");
+	BUILD_BUG_ON(SECURITY_FS_USE_MAX != 7);
+	switch (sbsec->behavior) {
+	case SECURITY_FS_USE_XATTR:
+	case SECURITY_FS_USE_TRANS:
+	case SECURITY_FS_USE_TASK:
+	case SECURITY_FS_USE_NATIVE:
+		return 1;
+	case SECURITY_FS_USE_GENFS:
+		return selinux_is_genfs_special_handling(sb);
+	/* A context= mount has one fixed label, never per-inode relabeling. */
+	case SECURITY_FS_USE_MNTPOINT:
+	case SECURITY_FS_USE_NONE:
+	default:
+		return 0;
+	}
 }
 
 static int sb_finish_set_opts(struct super_block *sb)
@@ -849,7 +868,9 @@ static int selinux_set_mnt_opts(struct super_block *sb,
 		// [ SEC_SELINUX_PORTING_COMMON
 		!strcmp(sb->s_type->name, "configfs") ||
 		// ] SEC_SELINUX_PORTING_COMMON
-	    !strcmp(sb->s_type->name, "pstore"))
+	    !strcmp(sb->s_type->name, "pstore") ||
+	    (selinux_policycap_functionfs_seclabel &&
+	     !strcmp(sb->s_type->name, "functionfs")))
 		sbsec->flags |= SE_SBGENFS;
 
 	if (!sbsec->behavior) {
@@ -1281,6 +1302,14 @@ static inline int default_protocol_dgram(int protocol)
 
 static inline u16 socket_type_to_security_class(int family, int type, int protocol)
 {
+	int extsockclass = selinux_policycap_extsockclass;
+
+#if PF_MAX > 41
+#error Review extended socket mapping for new legacy-kernel address families.
+#endif
+#if defined(CONFIG_IP_SCTP) || defined(CONFIG_IP_SCTP_MODULE)
+#error SCTP association and bind/connect LSM hooks are not backported.
+#endif
 	switch (family) {
 	case PF_UNIX:
 		switch (type) {
@@ -1289,6 +1318,10 @@ static inline u16 socket_type_to_security_class(int family, int type, int protoc
 			return SECCLASS_UNIX_STREAM_SOCKET;
 		case SOCK_DGRAM:
 			return SECCLASS_UNIX_DGRAM_SOCKET;
+		case SOCK_RAW:
+			if (extsockclass)
+				return SECCLASS_UNIX_DGRAM_SOCKET;
+			break;
 		}
 		break;
 	case PF_INET:
@@ -1297,11 +1330,22 @@ static inline u16 socket_type_to_security_class(int family, int type, int protoc
 		case SOCK_STREAM:
 			if (default_protocol_stream(protocol))
 				return SECCLASS_TCP_SOCKET;
+			else if (extsockclass && protocol == IPPROTO_SCTP)
+				return SECCLASS_SCTP_SOCKET;
 			else
 				return SECCLASS_RAWIP_SOCKET;
+		case SOCK_SEQPACKET:
+			if (extsockclass && default_protocol_stream(protocol))
+				return SECCLASS_TCP_SOCKET;
+			if (extsockclass && protocol == IPPROTO_SCTP)
+				return SECCLASS_SCTP_SOCKET;
+			return SECCLASS_RAWIP_SOCKET;
 		case SOCK_DGRAM:
 			if (default_protocol_dgram(protocol))
 				return SECCLASS_UDP_SOCKET;
+			else if (extsockclass && (protocol == IPPROTO_ICMP ||
+						  protocol == IPPROTO_ICMPV6))
+				return SECCLASS_ICMP_SOCKET;
 			else
 				return SECCLASS_RAWIP_SOCKET;
 		case SOCK_DCCP:
@@ -1353,6 +1397,59 @@ static inline u16 socket_type_to_security_class(int family, int type, int protoc
 		return SECCLASS_KEY_SOCKET;
 	case PF_APPLETALK:
 		return SECCLASS_APPLETALK_SOCKET;
+	}
+
+	if (extsockclass) {
+		switch (family) {
+		case PF_AX25:
+			return SECCLASS_AX25_SOCKET;
+		case PF_IPX:
+			return SECCLASS_IPX_SOCKET;
+		case PF_NETROM:
+			return SECCLASS_NETROM_SOCKET;
+		case PF_ATMPVC:
+			return SECCLASS_ATMPVC_SOCKET;
+		case PF_X25:
+			return SECCLASS_X25_SOCKET;
+		case PF_ROSE:
+			return SECCLASS_ROSE_SOCKET;
+		case PF_DECnet:
+			return SECCLASS_DECNET_SOCKET;
+		case PF_ATMSVC:
+			return SECCLASS_ATMSVC_SOCKET;
+		case PF_RDS:
+			return SECCLASS_RDS_SOCKET;
+		case PF_IRDA:
+			return SECCLASS_IRDA_SOCKET;
+		case PF_PPPOX:
+			return SECCLASS_PPPOX_SOCKET;
+		case PF_LLC:
+			return SECCLASS_LLC_SOCKET;
+		case PF_CAN:
+			return SECCLASS_CAN_SOCKET;
+		case PF_TIPC:
+			return SECCLASS_TIPC_SOCKET;
+		case PF_BLUETOOTH:
+			return SECCLASS_BLUETOOTH_SOCKET;
+		case PF_IUCV:
+			return SECCLASS_IUCV_SOCKET;
+		case PF_RXRPC:
+			return SECCLASS_RXRPC_SOCKET;
+		case PF_ISDN:
+			return SECCLASS_ISDN_SOCKET;
+		case PF_PHONET:
+			return SECCLASS_PHONET_SOCKET;
+		case PF_IEEE802154:
+			return SECCLASS_IEEE802154_SOCKET;
+		case PF_CAIF:
+			return SECCLASS_CAIF_SOCKET;
+		case PF_ALG:
+			return SECCLASS_ALG_SOCKET;
+		case PF_NFC:
+			return SECCLASS_NFC_SOCKET;
+		case PF_VSOCK:
+			return SECCLASS_VSOCK_SOCKET;
+		}
 	}
 
 	return SECCLASS_SOCKET;
@@ -2299,8 +2396,21 @@ static int check_nnp_nosuid(const struct linux_binprm *bprm,
 			    const struct task_security_struct *new_tsec)
 {
 	int nnp = (bprm->unsafe & LSM_UNSAFE_NO_NEW_PRIVS);
-	int nosuid = (bprm->file->f_path.mnt->mnt_flags & MNT_NOSUID);
+	int nosuid = (bprm->file->f_path.mnt->mnt_flags & MNT_NOSUID) ||
+		     !our_mnt(bprm->file->f_path.mnt);
 	int rc;
+	u32 av;
+
+	/*
+	 * Equivalent to modern mnt_may_suid() for this USER_NS=n kernel:
+	 * our_mnt() is check_mnt(real_mount(mnt)), and current_in_userns()
+	 * is always true without user namespaces. Foreign mounts must not
+	 * bypass nosuid checks through inherited FDs or /proc paths.
+	 * A USER_NS build needs a full superblock-owner backport first.
+	 */
+#ifdef CONFIG_USER_NS
+#error "gta3xlwifi NNP backport requires CONFIG_USER_NS=n"
+#endif
 
 	if (!nnp && !nosuid)
 		return 0; /* neither NNP nor nosuid */
@@ -2309,8 +2419,25 @@ static int check_nnp_nosuid(const struct linux_binprm *bprm,
 		return 0; /* No change in credentials */
 
 	/*
-	 * The only transitions we permit under NNP or nosuid
-	 * are transitions to bounded SIDs, i.e. SIDs that are
+	 * The policy may explicitly allow the transition under NNP/nosuid.
+	 * Require every applicable process2 permission, not just either one.
+	 * Regular process:transition and file:entrypoint checks still follow
+	 * in selinux_bprm_set_creds(). Keep the bounded-SID fallback below.
+	 */
+	if (selinux_policycap_nnp_nosuid_transition) {
+		av = 0;
+		if (nnp)
+			av |= PROCESS2__NNP_TRANSITION;
+		if (nosuid)
+			av |= PROCESS2__NOSUID_TRANSITION;
+		rc = avc_has_perm(old_tsec->sid, new_tsec->sid,
+				  SECCLASS_PROCESS2, av, NULL);
+		if (!rc)
+			return 0;
+	}
+
+	/*
+	 * We also permit transitions to bounded SIDs, i.e. SIDs that are
 	 * guaranteed to only be allowed a subset of the permissions
 	 * of the current SID.
 	 */
@@ -3111,6 +3238,23 @@ static int selinux_inode_setattr(struct dentry *dentry, struct iattr *iattr)
 	return dentry_has_perm(cred, dentry, av);
 }
 
+static int selinux_path_notify(const struct path *path, u64 mask,
+			       unsigned int obj_type)
+{
+	u32 perm = FILE__WATCH;
+
+#if defined(CONFIG_FANOTIFY) || defined(CONFIG_FANOTIFY_MODULE)
+#error Fanotify mount/superblock/permission mediation is not backported.
+#endif
+	/* Do not pretend unsupported mark kinds or permission events work. */
+	if (obj_type != FSNOTIFY_OBJ_TYPE_INODE ||
+	    (mask & ALL_FSNOTIFY_PERM_EVENTS))
+		return -EOPNOTSUPP;
+	if (mask & (FS_ACCESS | FS_CLOSE_NOWRITE))
+		perm |= FILE__WATCH_READS;
+	return path_has_perm(current_cred(), path, perm);
+}
+
 static int selinux_inode_getattr(const struct path *path)
 {
 	return path_has_perm(current_cred(), path, FILE__GETATTR);
@@ -3178,7 +3322,7 @@ static int selinux_inode_setxattr(struct dentry *dentry, const char *name,
 
 			/* We strip a nul only if it is at the end, otherwise the
 			 * context contains a nul and we should audit that */
-			if (value) {
+			if (value && size) {
 				str = value;
 				if (str[size - 1] == '\0')
 					audit_size = size - 1;
@@ -3451,7 +3595,7 @@ static int ioctl_has_perm(const struct cred *cred, struct file *file,
 		return 0;
 
 	rc = avc_has_extended_perms(ssid, isec->sid, isec->sclass,
-			requested, driver, xperm, &ad);
+			requested, driver, AVC_EXT_IOCTL, xperm, &ad);
 out:
 	return rc;
 }
@@ -3557,6 +3701,18 @@ static int selinux_mmap_addr(unsigned long addr)
 static int selinux_mmap_file(struct file *file, unsigned long reqprot,
 			     unsigned long prot, unsigned long flags)
 {
+	struct common_audit_data ad;
+	int rc;
+
+	if (file) {
+		ad.type = LSM_AUDIT_DATA_PATH;
+		ad.u.path = file->f_path;
+		rc = inode_has_perm(current_cred(), file_inode(file),
+				    FILE__MAP, &ad);
+		if (rc)
+			return rc;
+	}
+
 	if (selinux_checkreqprot)
 		prot = reqprot;
 
@@ -3880,6 +4036,38 @@ static int selinux_kernel_module_from_file(struct file *file)
 				SYSTEM__MODULE_LOAD, &ad);
 }
 
+static int selinux_kernel_fw_from_file(struct file *file, char *buf, size_t size)
+{
+	struct common_audit_data ad;
+	struct inode_security_struct *isec;
+	struct file_security_struct *fsec;
+	struct inode *inode;
+	u32 sid = current_sid();
+	int rc;
+
+	/* User-helper firmware completion has no backing file. */
+	if (file == NULL)
+		return avc_has_perm(sid, sid, SECCLASS_SYSTEM,
+					SYSTEM__FIRMWARE_LOAD, NULL);
+
+	/* Direct loading retains the legacy PATH audit and FD-use checks. */
+	ad.type = LSM_AUDIT_DATA_PATH;
+	ad.u.path = file->f_path;
+
+	inode = file_inode(file);
+	isec = inode->i_security;
+	fsec = file->f_security;
+
+	if (sid != fsec->sid) {
+		rc = avc_has_perm(sid, fsec->sid, SECCLASS_FD, FD__USE, &ad);
+		if (rc)
+			return rc;
+	}
+
+	return avc_has_perm(sid, isec->sid, SECCLASS_SYSTEM,
+				SYSTEM__FIRMWARE_LOAD, &ad);
+}
+
 static int selinux_task_setpgid(struct task_struct *p, pid_t pgid)
 {
 	return current_has_perm(p, PROCESS__SETPGID);
@@ -3913,6 +4101,22 @@ static int selinux_task_setioprio(struct task_struct *p, int ioprio)
 static int selinux_task_getioprio(struct task_struct *p)
 {
 	return current_has_perm(p, PROCESS__GETSCHED);
+}
+
+
+static int selinux_task_prlimit(const struct cred *cred, const struct cred *tcred,
+				unsigned int flags)
+{
+	u32 av = 0;
+
+	if (!flags)
+		return 0;
+	if (flags & LSM_PRLIMIT_WRITE)
+		av |= PROCESS__SETRLIMIT;
+	if (flags & LSM_PRLIMIT_READ)
+		av |= PROCESS__GETRLIMIT;
+	return avc_has_perm(cred_sid(cred), cred_sid(tcred),
+			    SECCLASS_PROCESS, av, NULL);
 }
 
 static int selinux_task_setrlimit(struct task_struct *p, unsigned int resource,
@@ -4397,6 +4601,14 @@ static int selinux_socket_bind(struct socket *sock, struct sockaddr *address, in
 
 		case SECCLASS_UDP_SOCKET:
 			node_perm = UDP_SOCKET__NODE_BIND;
+			break;
+
+		case SECCLASS_ICMP_SOCKET:
+			node_perm = ICMP_SOCKET__NODE_BIND;
+			break;
+
+		case SECCLASS_SCTP_SOCKET:
+			node_perm = SCTP_SOCKET__NODE_BIND;
 			break;
 
 		case SECCLASS_DCCP_SOCKET:
@@ -5006,6 +5218,45 @@ static int selinux_tun_dev_open(void *security)
 	return 0;
 }
 
+static int nlmsg_sock_has_perm(struct task_struct *task, struct sock *sk, u32 perms,
+			       const struct selinux_netlink_state *state)
+{
+	struct sk_security_struct *sksec = sk->sk_security;
+	struct common_audit_data ad;
+	struct lsm_network_audit net = {0,};
+	u32 tsid = task_sid(task);
+
+	if (!sksec)
+		return -EFAULT;
+	if (sksec->sid == SECINITSID_KERNEL)
+		return 0;
+
+	ad.type = LSM_AUDIT_DATA_NET;
+	ad.u.net = &net;
+	ad.u.net->sk = sk;
+
+	return avc_has_perm_seqno(tsid, sksec->sid, sksec->sclass, perms, &ad,
+				  state->seqno);
+}
+
+
+static int nlmsg_sock_has_extended_perms(struct sock *sk, u32 perms, u16 nlmsg_type,
+			const struct selinux_netlink_state *state)
+{
+	struct sk_security_struct *sksec = sk->sk_security;
+	struct common_audit_data ad;
+
+	if (!sksec)
+		return -EFAULT;
+	if (sksec->sid == SECINITSID_KERNEL && !state->alwaysnetwork)
+		return 0;
+	ad.type = LSM_AUDIT_DATA_NLMSGTYPE;
+	ad.u.nlmsg_type = nlmsg_type;
+	return avc_has_extended_perms_seqno(current_sid(), sksec->sid, sksec->sclass,
+				      perms, nlmsg_type >> 8, AVC_EXT_NLMSG,
+				      nlmsg_type & 0xff, &ad, state->seqno);
+}
+
 static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 {
 	int rc = 0;
@@ -5014,8 +5265,14 @@ static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 	unsigned char *data = skb->data;
 	struct nlmsghdr *nlh;
 	struct sk_security_struct *sksec = sk->sk_security;
-	u16 sclass = sksec->sclass;
+	struct selinux_netlink_state state;
+	u16 sclass;
 	u32 perm;
+
+	if (!sksec)
+		return -EFAULT;
+	sclass = sksec->sclass;
+	security_netlink_state(&state);
 
 	while (data_len >= nlmsg_total_size(0)) {
 		nlh = (struct nlmsghdr *)data;
@@ -5027,11 +5284,14 @@ static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 		 *       messages with length fields that are clearly junk
 		 */
 		if (nlh->nlmsg_len < NLMSG_HDRLEN || nlh->nlmsg_len > data_len)
-			return 0;
+			goto out;
 
-		rc = selinux_nlmsg_lookup(sclass, nlh->nlmsg_type, &perm);
+		rc = selinux_nlmsg_lookup(sclass, nlh->nlmsg_type, &perm, &state);
 		if (rc == 0) {
-			rc = sock_has_perm(current, sk, perm);
+			if (state.xperm)
+				rc = nlmsg_sock_has_extended_perms(sk, perm, nlh->nlmsg_type, &state);
+			else
+				rc = nlmsg_sock_has_perm(current, sk, perm, &state);
 			if (rc)
 				return rc;
 		} else if (rc == -EINVAL) {
@@ -5042,7 +5302,7 @@ static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 				sk->sk_protocol, nlh->nlmsg_type,
 				secclass_map[sclass - 1].name,
 				task_pid_nr(current), current->comm);
-			if (selinux_enforcing && !security_get_allow_unknown())
+			if (selinux_enforcing && !state.allow_unknown)
 				return rc;
 			rc = 0;
 		} else if (rc == -ENOENT) {
@@ -5055,12 +5315,14 @@ static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 		/* move to the next message after applying netlink padding */
 		msg_len = NLMSG_ALIGN(nlh->nlmsg_len);
 		if (msg_len >= data_len)
-			return 0;
+			goto out;
 		data_len -= msg_len;
 		data += msg_len;
 	}
 
-	return rc;
+out:
+	/* A reload invalidates all successful paths, including ignored tails. */
+	return security_netlink_state_valid(&state) ? rc : -EAGAIN;
 }
 
 #ifdef CONFIG_NETFILTER
@@ -6115,6 +6377,63 @@ static int selinux_key_getsecurity(struct key *key, char **_buffer)
 #endif
 
 //CONFIG_RKP_KDP
+#ifdef CONFIG_PERF_EVENTS
+static int selinux_perf_event_open(int type)
+{
+	u32 requested, sid = current_sid();
+
+	if (type == PERF_SECURITY_OPEN)
+		requested = PERF_EVENT__OPEN;
+	else if (type == PERF_SECURITY_CPU)
+		requested = PERF_EVENT__CPU;
+	else if (type == PERF_SECURITY_KERNEL)
+		requested = PERF_EVENT__KERNEL;
+	else if (type == PERF_SECURITY_TRACEPOINT)
+		requested = PERF_EVENT__TRACEPOINT;
+	else
+		return -EINVAL;
+
+	return avc_has_perm(sid, sid, SECCLASS_PERF_EVENT,
+			    requested, NULL);
+}
+
+static int selinux_perf_event_alloc(struct perf_event *event)
+{
+	struct perf_event_security_struct *perfsec;
+
+	perfsec = kmalloc(sizeof(*perfsec), GFP_KERNEL);
+	if (!perfsec)
+		return -ENOMEM;
+	perfsec->sid = current_sid();
+	event->security = perfsec;
+	return 0;
+}
+
+static int selinux_perf_event_read(struct perf_event *event)
+{
+	struct perf_event_security_struct *perfsec = event->security;
+	u32 sid = current_sid();
+
+	if (!perfsec)
+		return -EACCES;
+
+	return avc_has_perm(sid, perfsec->sid,
+			    SECCLASS_PERF_EVENT, PERF_EVENT__READ, NULL);
+}
+
+static int selinux_perf_event_write(struct perf_event *event)
+{
+	struct perf_event_security_struct *perfsec = event->security;
+	u32 sid = current_sid();
+
+	if (!perfsec)
+		return -EACCES;
+
+	return avc_has_perm(sid, perfsec->sid,
+			    SECCLASS_PERF_EVENT, PERF_EVENT__WRITE, NULL);
+}
+#endif
+
 static struct security_hook_list selinux_hooks[] __kdp_ro = {
 	LSM_HOOK_INIT(binder_set_context_mgr, selinux_binder_set_context_mgr),
 	LSM_HOOK_INIT(binder_transaction, selinux_binder_transaction),
@@ -6168,6 +6487,7 @@ static struct security_hook_list selinux_hooks[] __kdp_ro = {
 	LSM_HOOK_INIT(inode_follow_link, selinux_inode_follow_link),
 	LSM_HOOK_INIT(inode_permission, selinux_inode_permission),
 	LSM_HOOK_INIT(inode_setattr, selinux_inode_setattr),
+	LSM_HOOK_INIT(path_notify, selinux_path_notify),
 	LSM_HOOK_INIT(inode_getattr, selinux_inode_getattr),
 	LSM_HOOK_INIT(inode_setxattr, selinux_inode_setxattr),
 	LSM_HOOK_INIT(inode_post_setxattr, selinux_inode_post_setxattr),
@@ -6203,6 +6523,7 @@ static struct security_hook_list selinux_hooks[] __kdp_ro = {
 	LSM_HOOK_INIT(kernel_create_files_as, selinux_kernel_create_files_as),
 	LSM_HOOK_INIT(kernel_module_request, selinux_kernel_module_request),
 	LSM_HOOK_INIT(kernel_module_from_file, selinux_kernel_module_from_file),
+	LSM_HOOK_INIT(kernel_fw_from_file, selinux_kernel_fw_from_file),
 	LSM_HOOK_INIT(task_setpgid, selinux_task_setpgid),
 	LSM_HOOK_INIT(task_getpgid, selinux_task_getpgid),
 	LSM_HOOK_INIT(task_getsid, selinux_task_getsid),
@@ -6210,6 +6531,13 @@ static struct security_hook_list selinux_hooks[] __kdp_ro = {
 	LSM_HOOK_INIT(task_setnice, selinux_task_setnice),
 	LSM_HOOK_INIT(task_setioprio, selinux_task_setioprio),
 	LSM_HOOK_INIT(task_getioprio, selinux_task_getioprio),
+#ifdef CONFIG_PERF_EVENTS
+	LSM_HOOK_INIT(perf_event_open, selinux_perf_event_open),
+	LSM_HOOK_INIT(perf_event_alloc, selinux_perf_event_alloc),
+	LSM_HOOK_INIT(perf_event_read, selinux_perf_event_read),
+	LSM_HOOK_INIT(perf_event_write, selinux_perf_event_write),
+#endif
+	LSM_HOOK_INIT(task_prlimit, selinux_task_prlimit),
 	LSM_HOOK_INIT(task_setrlimit, selinux_task_setrlimit),
 	LSM_HOOK_INIT(task_setscheduler, selinux_task_setscheduler),
 	LSM_HOOK_INIT(task_getscheduler, selinux_task_getscheduler),

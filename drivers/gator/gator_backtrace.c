@@ -15,8 +15,8 @@
 #define GATOR_USER_UNWINDING                        0
 #endif
 
-/* on 4.10 walk_stackframe was unexported so use save_stack_trace instead */
-#if defined(MODULE) && defined(__aarch64__) && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0))
+/* ARM64 modules use the exported, bounded interrupted-register API. */
+#if defined(MODULE) && defined(__aarch64__)
 #define GATOR_KERNEL_UNWINDING_USE_WALK_STACKFRAME  0
 #else
 #define GATOR_KERNEL_UNWINDING_USE_WALK_STACKFRAME  1
@@ -118,7 +118,12 @@ static void report_trace(unsigned int cpu, struct stack_trace * trace)
     for (index = 0; index < trace->nr_entries; ++index) {
         unsigned long addr = trace->entries[index];
 #if defined(MODULE)
-        struct module * mod = __module_address(addr);
+        struct module * mod;
+#endif
+        if (addr == ULONG_MAX)
+            break;
+#if defined(MODULE)
+        mod = __module_address(addr);
         if (mod) {
             cookie = get_cookie(cpu, current, mod->name, false);
             addr = addr -
@@ -154,7 +159,7 @@ static void kernel_backtrace(int cpu, struct pt_regs *const regs)
         trace.max_entries = GATOR_KMOD_STACK_MAX_SIZE;
     }
 
-    save_stack_trace(&trace);
+    save_stack_trace_regs(regs, &trace);
 
     report_trace(cpu, &trace);
 }

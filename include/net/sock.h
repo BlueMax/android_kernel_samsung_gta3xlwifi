@@ -456,6 +456,9 @@ struct sock {
 #endif
 	__u32			sk_mark;
 	kuid_t			sk_uid;
+	/* Private immutable inet creator identity; current sk_uid may be chowned. */
+	u32                     sk_gta_creator_uid;
+	bool                    sk_gta_creator_valid;
 #ifdef CONFIG_CGROUP_NET_CLASSID
 	u32			sk_classid;
 #endif
@@ -1644,6 +1647,9 @@ void sk_common_release(struct sock *sk);
 
 /* Initialise core socket variables */
 void sock_init_data(struct socket *sock, struct sock *sk);
+void gta3xlwifi_socket_creator_init(struct sock *sk, bool kernel_socket);
+/* Caller holds a socket reference or its lookup's protected lifetime. */
+bool gta3xlwifi_socket_creator_uid(const struct sock *sk, u32 *uid);
 
 /*
  * Socket reference counting postulates.

@@ -155,6 +155,9 @@
  *
  * Security hooks for inode operations.
  *
+ * @path_notify:
+ *	Mediate inode notification marks using the event mask and target path.
+ *	This hook is independent of CONFIG_SECURITY_PATH.
  * @inode_alloc_security:
  *	Allocate and attach a security structure to @inode->i_security.  The
  *	i_security field is initialized to NULL when the inode structure is
@@ -605,6 +608,18 @@
  *	Check permission before getting the ioprio value of @p.
  *	@p contains the task_struct of process.
  *	Return 0 if permission is granted.
+ * @perf_event_open:
+ *	Mediate the perf open/CPU/kernel/tracepoint operation category.
+ * @perf_event_alloc:
+ *	Allocate and label the single-owner legacy event security blob.
+ * @perf_event_read:
+ *	Mediate reads/mappings using the event creator's security label.
+ * @perf_event_write:
+ *	Mediate mutating event ioctls using that label.
+ * @task_prlimit:
+ *	Check get/set resource-limit access using stable caller/target credentials.
+ *	@flags contains LSM_PRLIMIT_READ and/or LSM_PRLIMIT_WRITE.
+ *	Return 0 if permitted, or a negative error. Caller holds RCU.
  * @task_setrlimit:
  *	Check permission before setting the resource limits of the current
  *	process for @resource to @new_rlim.  The old resource limit values can
@@ -1376,6 +1391,7 @@ union security_list_options {
 	int (*path_chroot)(struct path *path);
 #endif
 
+	int (*path_notify)(const struct path *path, u64 mask, unsigned int obj_type);
 	int (*inode_alloc_security)(struct inode *inode);
 	void (*inode_free_security)(struct inode *inode);
 	int (*inode_init_security)(struct inode *inode, struct inode *dir,
@@ -1462,6 +1478,14 @@ union security_list_options {
 	int (*task_setnice)(struct task_struct *p, int nice);
 	int (*task_setioprio)(struct task_struct *p, int ioprio);
 	int (*task_getioprio)(struct task_struct *p);
+#ifdef CONFIG_PERF_EVENTS
+	int (*perf_event_open)(int type);
+	int (*perf_event_alloc)(struct perf_event *event);
+	int (*perf_event_read)(struct perf_event *event);
+	int (*perf_event_write)(struct perf_event *event);
+#endif
+	int (*task_prlimit)(const struct cred *cred, const struct cred *tcred,
+			    unsigned int flags);
 	int (*task_setrlimit)(struct task_struct *p, unsigned int resource,
 				struct rlimit *new_rlim);
 	int (*task_setscheduler)(struct task_struct *p);
@@ -1662,6 +1686,7 @@ struct security_hook_heads {
 	struct list_head path_chown;
 	struct list_head path_chroot;
 #endif
+	struct list_head path_notify;
 	struct list_head inode_alloc_security;
 	struct list_head inode_free_security;
 	struct list_head inode_init_security;
@@ -1721,6 +1746,13 @@ struct security_hook_heads {
 	struct list_head task_setnice;
 	struct list_head task_setioprio;
 	struct list_head task_getioprio;
+#ifdef CONFIG_PERF_EVENTS
+	struct list_head perf_event_open;
+	struct list_head perf_event_alloc;
+	struct list_head perf_event_read;
+	struct list_head perf_event_write;
+#endif
+	struct list_head task_prlimit;
 	struct list_head task_setrlimit;
 	struct list_head task_setscheduler;
 	struct list_head task_getscheduler;

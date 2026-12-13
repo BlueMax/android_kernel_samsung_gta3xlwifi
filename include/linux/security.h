@@ -31,7 +31,12 @@
 
 struct linux_binprm;
 struct cred;
+struct perf_event;
 struct rlimit;
+
+/* Flags for security_task_prlimit(), matching the modern kernel ABI. */
+#define LSM_PRLIMIT_READ 1
+#define LSM_PRLIMIT_WRITE 2
 struct siginfo;
 struct sem_array;
 struct sembuf;
@@ -263,6 +268,7 @@ int security_dentry_init_security(struct dentry *dentry, int mode,
 					struct qstr *name, void **ctx,
 					u32 *ctxlen);
 
+int security_path_notify(const struct path *path, u64 mask, unsigned int obj_type);
 int security_inode_alloc(struct inode *inode);
 void security_inode_free(struct inode *inode);
 int security_inode_init_security(struct inode *inode, struct inode *dir,
@@ -338,6 +344,16 @@ void security_task_getsecid(struct task_struct *p, u32 *secid);
 int security_task_setnice(struct task_struct *p, int nice);
 int security_task_setioprio(struct task_struct *p, int ioprio);
 int security_task_getioprio(struct task_struct *p);
+#ifdef CONFIG_PERF_EVENTS
+int security_perf_event_open(int type);
+int security_perf_event_alloc(struct perf_event *event);
+void security_perf_event_free(struct perf_event *event);
+int security_perf_event_read(struct perf_event *event);
+int security_perf_event_write(struct perf_event *event);
+#endif
+
+int security_task_prlimit(const struct cred *cred, const struct cred *tcred,
+			  unsigned int flags);
 int security_task_setrlimit(struct task_struct *p, unsigned int resource,
 		struct rlimit *new_rlim);
 int security_task_setscheduler(struct task_struct *p);
@@ -586,6 +602,13 @@ static inline int security_sb_clone_mnt_opts(const struct super_block *oldsb,
 }
 
 static inline int security_sb_parse_opts_str(char *options, struct security_mnt_opts *opts)
+{
+	return 0;
+}
+
+
+static inline int security_path_notify(const struct path *path, u64 mask,
+				unsigned int obj_type)
 {
 	return 0;
 }
@@ -931,6 +954,22 @@ static inline int security_task_setioprio(struct task_struct *p, int ioprio)
 }
 
 static inline int security_task_getioprio(struct task_struct *p)
+{
+	return 0;
+}
+
+
+#ifdef CONFIG_PERF_EVENTS
+static inline int security_perf_event_open(int type) { return 0; }
+static inline int security_perf_event_alloc(struct perf_event *event) { return 0; }
+static inline void security_perf_event_free(struct perf_event *event) { }
+static inline int security_perf_event_read(struct perf_event *event) { return 0; }
+static inline int security_perf_event_write(struct perf_event *event) { return 0; }
+#endif
+
+static inline int security_task_prlimit(const struct cred *cred,
+					const struct cred *tcred,
+					unsigned int flags)
 {
 	return 0;
 }

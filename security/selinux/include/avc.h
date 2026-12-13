@@ -63,6 +63,9 @@ struct selinux_audit_data {
  * AVC operations
  */
 
+#define AVC_EXT_IOCTL 1
+#define AVC_EXT_NLMSG 2
+
 void __init avc_init(void);
 
 static inline u32 avc_audit_required(u32 requested,
@@ -158,8 +161,14 @@ int avc_has_perm_flags(u32 ssid, u32 tsid,
 		       int flags);
 
 int avc_has_extended_perms(u32 ssid, u32 tsid, u16 tclass, u32 requested,
-		u8 driver, u8 perm, struct common_audit_data *ad);
+		u8 driver, u8 base_perm, u8 perm, struct common_audit_data *ad);
 
+
+int avc_has_perm_seqno(u32 ssid, u32 tsid, u16 tclass, u32 requested,
+		     struct common_audit_data *ad, u32 seqno);
+int avc_has_extended_perms_seqno(u32 ssid, u32 tsid, u16 tclass, u32 requested,
+			u8 driver, u8 base_perm, u8 perm,
+			struct common_audit_data *ad, u32 seqno);
 
 u32 avc_policy_seqno(void);
 

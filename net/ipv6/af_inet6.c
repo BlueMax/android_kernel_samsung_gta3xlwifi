@@ -46,6 +46,7 @@
 
 #include <net/ip.h>
 #include <net/ipv6.h>
+#include <net/gta3xlwifi_uid_permissions.h>
 #include <net/udp.h>
 #include <net/udplite.h>
 #include <net/tcp.h>
@@ -194,6 +195,7 @@ lookup_protocol:
 		goto out;
 
 	sock_init_data(sock, sk);
+	gta3xlwifi_socket_creator_init(sk, kern);
 
 	err = 0;
 	if (INET_PROTOSW_REUSE & answer_flags)
@@ -261,6 +263,11 @@ lookup_protocol:
 			sk_common_release(sk);
 			goto out;
 		}
+	}
+	if (!kern) {
+		err = gta3xlwifi_uid_inet_create_check();
+		if (err)
+			sk_common_release(sk);
 	}
 out:
 	return err;

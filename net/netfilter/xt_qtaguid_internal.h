@@ -258,6 +258,7 @@ struct sock_tag {
 	struct sock *sk;  /* Only used as a number, never dereferenced */
 	/* Used to associate with a given pid */
 	struct list_head list;   /* in proc_qtu_data.sock_tag_list */
+	/* Zero only for privileged opt-in socket-owned tags. Never a user PID. */
 	pid_t pid;
 
 	tag_t tag;
@@ -340,6 +341,9 @@ struct proc_qtu_data {
 	pid_t pid;
 
 	struct uid_tag_data *parent_tag_data;
+
+	/* Opt-in only through the root/CAP_NET_ADMIN private ioctl. */
+	bool socket_owned;
 
 	/* Tracks the sock_tags that need freeing upon this proc's death */
 	struct list_head sock_tag_list;

@@ -115,6 +115,7 @@
 #include <net/ping.h>
 #include <linux/skbuff.h>
 #include <net/sock.h>
+#include <net/gta3xlwifi_uid_permissions.h>
 #include <net/raw.h>
 #include <net/icmp.h>
 #include <net/inet_common.h>
@@ -377,6 +378,7 @@ lookup_protocol:
 	inet->inet_id = 0;
 
 	sock_init_data(sock, sk);
+	gta3xlwifi_socket_creator_init(sk, kern);
 
 	sk->sk_destruct	   = inet_sock_destruct;
 	sk->sk_protocol	   = protocol;
@@ -405,6 +407,13 @@ lookup_protocol:
 
 	if (sk->sk_prot->init) {
 		err = sk->sk_prot->init(sk);
+		if (err) {
+			sk_common_release(sk);
+			goto out;
+		}
+	}
+	if (!kern) {
+		err = gta3xlwifi_uid_inet_create_check();
 		if (err)
 			sk_common_release(sk);
 	}

@@ -73,7 +73,11 @@
 int selinux_android_netlink_route;
 int selinux_policycap_netpeer;
 int selinux_policycap_openperm;
+int selinux_policycap_extsockclass;
 int selinux_policycap_alwaysnetwork;
+int selinux_policycap_nnp_nosuid_transition;
+int selinux_policycap_functionfs_seclabel;
+int selinux_policycap_netlink_xperm;
 
 static DEFINE_RWLOCK(policy_rwlock);
 
@@ -617,28 +621,37 @@ static void type_attribute_bounds_av(struct context *scontext,
 	}
 }
 
-/*
- * flag which drivers have permissions
- * only looking for ioctl based extended permssions
- */
+/* Track driver and base-permission coverage for ioctl and netlink xperms. */
 void services_compute_xperms_drivers(
 		struct extended_perms *xperms,
 		struct avtab_node *node)
 {
 	unsigned int i;
 
-	if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLDRIVER) {
+	switch (node->datum.u.xperms->specified) {
+	case AVTAB_XPERMS_IOCTLDRIVER:
+		xperms->base_perms |= AVC_EXT_IOCTL;
 		/* if one or more driver has all permissions allowed */
 		for (i = 0; i < ARRAY_SIZE(xperms->drivers.p); i++)
 			xperms->drivers.p[i] |= node->datum.u.xperms->perms.p[i];
-	} else if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLFUNCTION) {
+		break;
+	case AVTAB_XPERMS_IOCTLFUNCTION:
+		xperms->base_perms |= AVC_EXT_IOCTL;
 		/* if allowing permissions within a driver */
 		security_xperm_set(xperms->drivers.p,
 					node->datum.u.xperms->driver);
+		break;
+	case AVTAB_XPERMS_NLMSG:
+		xperms->base_perms |= AVC_EXT_NLMSG;
+		/* if allowing permissions within a driver */
+		security_xperm_set(xperms->drivers.p,
+					node->datum.u.xperms->driver);
+		break;
 	}
 
-	/* If no ioctl commands are allowed, ignore auditallow and auditdeny */
-	if (node->key.specified & AVTAB_XPERMS_ALLOWED)
+	/* Preserve the old audit-only ioctl rule behavior with cap9 off. */
+	if (selinux_policycap_netlink_xperm ||
+	    (node->key.specified & AVTAB_XPERMS_ALLOWED))
 		xperms->len = 1;
 }
 
@@ -667,6 +680,7 @@ static void context_struct_compute_av(struct context *scontext,
 	if (xperms) {
 		memset(&xperms->drivers, 0, sizeof(xperms->drivers));
 		xperms->len = 0;
+		xperms->base_perms = 0;
 	}
 
 	if (unlikely(!tclass || tclass > policydb.p_classes.nprim)) {
@@ -947,57 +961,74 @@ static void avd_init(struct av_decision *avd)
 	avd->flags = 0;
 }
 
-void services_compute_xperms_decision(struct extended_perms_decision *xpermd,
-					struct avtab_node *node)
+static void update_xperms_extended_data(u8 specified,
+					const struct extended_perms_data *from,
+					struct extended_perms_data *xp_data)
 {
 	unsigned int i;
 
-	if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLFUNCTION) {
-		if (xpermd->driver != node->datum.u.xperms->driver)
-			return;
-	} else if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLDRIVER) {
-		if (!security_xperm_test(node->datum.u.xperms->perms.p,
-					xpermd->driver))
-			return;
-	} else {
-		BUG();
+	switch (specified) {
+	case AVTAB_XPERMS_IOCTLDRIVER:
+		memset(xp_data->p, 0xff, sizeof(xp_data->p));
+		break;
+	case AVTAB_XPERMS_IOCTLFUNCTION:
+	case AVTAB_XPERMS_NLMSG:
+		for (i = 0; i < ARRAY_SIZE(xp_data->p); i++)
+			xp_data->p[i] |= from->p[i];
+		break;
 	}
 
-	if (node->key.specified == AVTAB_XPERMS_ALLOWED) {
+}
+
+void services_compute_xperms_decision(struct extended_perms_decision *xpermd,
+					struct avtab_node *node)
+{
+	u16 specified;
+
+	switch (node->datum.u.xperms->specified) {
+	case AVTAB_XPERMS_IOCTLFUNCTION:
+		if (xpermd->base_perm != AVC_EXT_IOCTL ||
+		    xpermd->driver != node->datum.u.xperms->driver)
+			return;
+		break;
+	case AVTAB_XPERMS_IOCTLDRIVER:
+		if (xpermd->base_perm != AVC_EXT_IOCTL ||
+		    !security_xperm_test(node->datum.u.xperms->perms.p,
+					 xpermd->driver))
+			return;
+		break;
+	case AVTAB_XPERMS_NLMSG:
+		if (xpermd->base_perm != AVC_EXT_NLMSG ||
+		    xpermd->driver != node->datum.u.xperms->driver)
+			return;
+		break;
+	default:
+		pr_warn_once(
+			"SELinux: unknown extended permission (%u) will be ignored\n",
+			node->datum.u.xperms->specified);
+		return;
+	}
+
+	specified = node->key.specified & ~(AVTAB_ENABLED | AVTAB_ENABLED_OLD);
+
+	if (specified == AVTAB_XPERMS_ALLOWED) {
 		xpermd->used |= XPERMS_ALLOWED;
-		if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLDRIVER) {
-			memset(xpermd->allowed->p, 0xff,
-					sizeof(xpermd->allowed->p));
-		}
-		if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLFUNCTION) {
-			for (i = 0; i < ARRAY_SIZE(xpermd->allowed->p); i++)
-				xpermd->allowed->p[i] |=
-					node->datum.u.xperms->perms.p[i];
-		}
-	} else if (node->key.specified == AVTAB_XPERMS_AUDITALLOW) {
+		update_xperms_extended_data(node->datum.u.xperms->specified,
+					    &node->datum.u.xperms->perms,
+					    xpermd->allowed);
+	} else if (specified == AVTAB_XPERMS_AUDITALLOW) {
 		xpermd->used |= XPERMS_AUDITALLOW;
-		if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLDRIVER) {
-			memset(xpermd->auditallow->p, 0xff,
-					sizeof(xpermd->auditallow->p));
-		}
-		if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLFUNCTION) {
-			for (i = 0; i < ARRAY_SIZE(xpermd->auditallow->p); i++)
-				xpermd->auditallow->p[i] |=
-					node->datum.u.xperms->perms.p[i];
-		}
-	} else if (node->key.specified == AVTAB_XPERMS_DONTAUDIT) {
+		update_xperms_extended_data(node->datum.u.xperms->specified,
+					    &node->datum.u.xperms->perms,
+					    xpermd->auditallow);
+	} else if (specified == AVTAB_XPERMS_DONTAUDIT) {
 		xpermd->used |= XPERMS_DONTAUDIT;
-		if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLDRIVER) {
-			memset(xpermd->dontaudit->p, 0xff,
-					sizeof(xpermd->dontaudit->p));
-		}
-		if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLFUNCTION) {
-			for (i = 0; i < ARRAY_SIZE(xpermd->dontaudit->p); i++)
-				xpermd->dontaudit->p[i] |=
-					node->datum.u.xperms->perms.p[i];
-		}
+		update_xperms_extended_data(node->datum.u.xperms->specified,
+					    &node->datum.u.xperms->perms,
+					    xpermd->dontaudit);
 	} else {
-		BUG();
+		pr_warn_once("SELinux: unknown specified key (%u)\n",
+			     node->key.specified);
 	}
 }
 
@@ -1005,7 +1036,9 @@ void security_compute_xperms_decision(u32 ssid,
 				u32 tsid,
 				u16 orig_tclass,
 				u8 driver,
-				struct extended_perms_decision *xpermd)
+				u8 base_perm,
+				struct extended_perms_decision *xpermd,
+				u32 *seqno)
 {
 	u16 tclass;
 	struct context *scontext, *tcontext;
@@ -1016,12 +1049,15 @@ void security_compute_xperms_decision(u32 ssid,
 	unsigned int i, j;
 
 	xpermd->driver = driver;
+	xpermd->base_perm = base_perm;
 	xpermd->used = 0;
 	memset(xpermd->allowed->p, 0, sizeof(xpermd->allowed->p));
 	memset(xpermd->auditallow->p, 0, sizeof(xpermd->auditallow->p));
 	memset(xpermd->dontaudit->p, 0, sizeof(xpermd->dontaudit->p));
 
 	read_lock(&policy_rwlock);
+	/* Bind these extended permissions to the same generation as the AV. */
+	*seqno = latest_granting;
 	if (!ss_initialized)
 		goto allow;
 
@@ -1104,6 +1140,7 @@ void security_compute_av(u32 ssid,
 	read_lock(&policy_rwlock);
 	avd_init(avd);
 	xperms->len = 0;
+	xperms->base_perms = 0;
 	if (!ss_initialized)
 		goto allow;
 
@@ -2016,11 +2053,43 @@ static void security_load_policycaps(void)
 						  POLICYDB_CAPABILITY_NETPEER);
 	selinux_policycap_openperm = ebitmap_get_bit(&policydb.policycaps,
 						  POLICYDB_CAPABILITY_OPENPERM);
+	selinux_policycap_extsockclass = ebitmap_get_bit(&policydb.policycaps,
+						  POLICYDB_CAPABILITY_EXTSOCKCLASS);
 	selinux_policycap_alwaysnetwork = ebitmap_get_bit(&policydb.policycaps,
 						  POLICYDB_CAPABILITY_ALWAYSNETWORK);
 
+	selinux_policycap_nnp_nosuid_transition = ebitmap_get_bit(&policydb.policycaps,
+						  POLICYDB_CAPABILITY_NNP_NOSUID_TRANSITION);
+
+	selinux_policycap_netlink_xperm = ebitmap_get_bit(&policydb.policycaps,
+						  POLICYDB_CAPABILITY_NETLINK_XPERM);
+	selinux_policycap_functionfs_seclabel = ebitmap_get_bit(&policydb.policycaps,
+						  POLICYDB_CAPABILITY_FUNCTIONFS_SECLABEL);
+
 	selinux_android_netlink_route = policydb.android_netlink_route;
-	selinux_nlmsg_init();
+}
+
+void security_netlink_state(struct selinux_netlink_state *state)
+{
+	read_lock(&policy_rwlock);
+	state->seqno = latest_granting;
+	state->initialized = ss_initialized;
+	state->xperm = ss_initialized ? selinux_policycap_netlink_xperm : 0;
+	state->route = ss_initialized ? selinux_android_netlink_route : 0;
+	state->alwaysnetwork = ss_initialized ? selinux_policycap_alwaysnetwork : 0;
+	state->allow_unknown = ss_initialized ? policydb.allow_unknown : 0;
+	read_unlock(&policy_rwlock);
+}
+
+int security_netlink_state_valid(const struct selinux_netlink_state *state)
+{
+	int valid;
+
+	read_lock(&policy_rwlock);
+	valid = state->seqno == latest_granting &&
+		state->initialized == ss_initialized;
+	read_unlock(&policy_rwlock);
+	return valid;
 }
 
 static int security_preserve_bools(struct policydb *p);
@@ -2078,9 +2147,12 @@ int security_load_policy(void *data, size_t len)
 			goto out;
 		}
 
+		/* Publish initial capabilities, initialization and generation together. */
+		write_lock_irq(&policy_rwlock);
 		security_load_policycaps();
 		ss_initialized = 1;
 		seqno = ++latest_granting;
+		write_unlock_irq(&policy_rwlock);
 		selinux_complete_init();
 		avc_ss_reset(seqno);
 		selnl_notify_policyload(seqno);

@@ -2233,6 +2233,33 @@ out:
 	return rc;
 }
 
+/* Accept only capabilities whose enforcement exists in this device profile.
+ * The netlink/AVC/snapshot and extended-socket backports are prerequisites.
+ * Unknown or not-yet-ported capabilities must not be silently ignored.
+ */
+static int policydb_check_legacy_caps(struct policydb *p)
+{
+	struct ebitmap_node *node;
+	unsigned int bit;
+
+	ebitmap_for_each_positive_bit(&p->policycaps, node, bit) {
+		switch (bit) {
+		case POLICYDB_CAPABILITY_NETPEER:
+		case POLICYDB_CAPABILITY_OPENPERM:
+		case POLICYDB_CAPABILITY_EXTSOCKCLASS:
+		case POLICYDB_CAPABILITY_ALWAYSNETWORK:
+		case POLICYDB_CAPABILITY_NNP_NOSUID_TRANSITION:
+		case POLICYDB_CAPABILITY_NETLINK_XPERM:
+		case POLICYDB_CAPABILITY_FUNCTIONFS_SECLABEL:
+			break;
+		default:
+			printk(KERN_ERR "SELinux: unsupported active policy capability %u in legacy profile\n", bit);
+			return -EOPNOTSUPP;
+		}
+	}
+	return 0;
+}
+
 /*
  * Read the configuration data from a policy database binary
  * representation file into a policy database structure.
@@ -2339,6 +2366,10 @@ int policydb_read(struct policydb *p, void *fp)
 		if (rc)
 			goto bad;
 	}
+
+	rc = policydb_check_legacy_caps(p);
+	if (rc)
+		goto bad;
 
 	if (p->policyvers >= POLICYDB_VERSION_PERMISSIVE) {
 		rc = ebitmap_read(&p->permissive_map, fp);

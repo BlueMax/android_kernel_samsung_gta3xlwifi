@@ -14,12 +14,17 @@
  */
 #define DEBUG
 
+#include <net/gta3xlwifi_socket_tables.h>
+#include <linux/capability.h>
 #include <linux/file.h>
 #include <linux/inetdevice.h>
 #include <linux/module.h>
 #include <linux/miscdevice.h>
 #include <linux/netfilter/x_tables.h>
 #include <linux/netfilter/xt_qtaguid.h>
+#include <uapi/linux/netfilter/xt_qtaguid_sock.h>
+#include <uapi/linux/netfilter/gta3xlwifi_appid.h>
+#include <uapi/linux/netfilter/gta3xlwifi_socket_uid.h>
 #include <linux/ratelimit.h>
 #include <linux/seq_file.h>
 #include <linux/skbuff.h>
@@ -2195,6 +2200,7 @@ static int ctrl_cmd_tag(const char *input)
 	unsigned int uid_int = 0;
 	tag_t acct_tag = make_atag_from_value(0);
 	tag_t full_tag;
+	bool socket_owned;
 	struct socket *el_socket;
 	int res, argc;
 	struct sock_tag *sock_tag_entry;
@@ -2254,7 +2260,20 @@ static int ctrl_cmd_tag(const char *input)
 
 	spin_lock_bh(&sock_tag_list_lock);
 	spin_lock_bh(&uid_tag_data_tree_lock);
+	pqd_entry = proc_qtu_data_tree_search(&proc_qtu_data_tree, current->tgid);
+	socket_owned = !IS_ERR_OR_NULL(pqd_entry) && pqd_entry->socket_owned;
 	sock_tag_entry = get_sock_stat_nl(el_socket->sk);
+	/* Only inet sockets have the required final file-release hook. Never
+	 * create/promote a socket-owned Unix/packet tag with no cleanup path.
+	 */
+	if ((socket_owned || (sock_tag_entry && !sock_tag_entry->pid)) &&
+	    (!el_socket->sk || (el_socket->sk->sk_family != AF_INET &&
+			      el_socket->sk->sk_family != AF_INET6))) {
+		res = -EAFNOSUPPORT;
+		spin_unlock_bh(&uid_tag_data_tree_lock);
+		spin_unlock_bh(&sock_tag_list_lock);
+		goto err_put;
+	}
 	tag_ref_entry = get_tag_ref(full_tag, &uid_tag_data_entry);
 	if (IS_ERR(tag_ref_entry)) {
 		res = PTR_ERR(tag_ref_entry);
@@ -2275,6 +2294,19 @@ static int ctrl_cmd_tag(const char *input)
 		BUG_ON(IS_ERR_OR_NULL(prev_tag_ref_entry));
 		BUG_ON(prev_tag_ref_entry->num_sock_tags <= 0);
 		prev_tag_ref_entry->num_sock_tags--;
+		/* Once socket-owned, never reattach to a process lifetime. A
+		 * privileged retag also safely promotes an existing legacy tag.
+		 */
+		if (socket_owned || !sock_tag_entry->pid) {
+			if (sock_tag_entry->list.next)
+				list_del_init(&sock_tag_entry->list);
+			else
+				INIT_LIST_HEAD(&sock_tag_entry->list);
+			sock_tag_entry->pid = 0;
+			free_tag_ref_from_utd_entry(prev_tag_ref_entry,
+						   uid_tag_data_entry);
+			put_utd_entry(uid_tag_data_entry);
+		}
 		sock_tag_entry->tag = full_tag;
 	} else {
 		CT_DEBUG("qtaguid: ctrl_tag(%s): newtag for sk=%p\n",
@@ -2300,16 +2332,19 @@ static int ctrl_cmd_tag(const char *input)
 		 */
 		sock_hold(el_socket->sk);
 		sock_tag_entry->sk = el_socket->sk;
-		sock_tag_entry->pid = current->tgid;
+		sock_tag_entry->pid = socket_owned ? 0 : current->tgid;
 		sock_tag_entry->tag = combine_atag_with_uid(acct_tag, uid_int);
-		pqd_entry = proc_qtu_data_tree_search(
-			&proc_qtu_data_tree, current->tgid);
 		/*
 		 * TODO: remove if, and start failing.
 		 * At first, we want to catch user-space code that is not
 		 * opening the /dev/xt_qtaguid.
 		 */
-		if (IS_ERR_OR_NULL(pqd_entry))
+		if (socket_owned) {
+			/* No process list owns this reference: the existing inet
+			 * final-release hook or explicit untag/delete releases it.
+			 */
+			INIT_LIST_HEAD(&sock_tag_entry->list);
+		} else if (IS_ERR_OR_NULL(pqd_entry))
 			pr_warn_once(
 				"qtaguid: %s(): "
 				"User space forgot to open /dev/xt_qtaguid? "
@@ -2396,22 +2431,22 @@ int qtaguid_untag(struct socket *el_socket, bool kernel)
 	 */
 	rb_erase(&sock_tag_entry->sock_node, &sock_tag_tree);
 
+	spin_lock_bh(&uid_tag_data_tree_lock);
 	tag_ref_entry = lookup_tag_ref(sock_tag_entry->tag, &utd_entry);
 	BUG_ON(!tag_ref_entry);
 	BUG_ON(tag_ref_entry->num_sock_tags <= 0);
-	spin_lock_bh(&uid_tag_data_tree_lock);
 	if (kernel)
 		pid = sock_tag_entry->pid;
 	else
 		pid = current->tgid;
-	pqd_entry = proc_qtu_data_tree_search(
-		&proc_qtu_data_tree, pid);
+	pqd_entry = sock_tag_entry->pid ? proc_qtu_data_tree_search(
+		&proc_qtu_data_tree, pid) : NULL;
 	/*
 	 * TODO: remove if, and start failing.
 	 * At first, we want to catch user-space code that is not
 	 * opening the /dev/xt_qtaguid.
 	 */
-	if (IS_ERR_OR_NULL(pqd_entry))
+	if (sock_tag_entry->pid && IS_ERR_OR_NULL(pqd_entry))
 		pr_warn_once("qtaguid: %s(): "
 			     "User space forgot to open /dev/xt_qtaguid? "
 			     "pid=%u tgid=%u sk_pid=%u, uid=%u\n", __func__,
@@ -2425,12 +2460,16 @@ int qtaguid_untag(struct socket *el_socket, bool kernel)
 	if (sock_tag_entry->list.next)
 		list_del(&sock_tag_entry->list);
 
-	spin_unlock_bh(&uid_tag_data_tree_lock);
-	/*
-	 * We don't free tag_ref from the utd_entry here,
-	 * only during a cmd_delete().
-	 */
 	tag_ref_entry->num_sock_tags--;
+	if (!sock_tag_entry->pid) {
+		/* No process-release will retire a socket-owned tag reference.
+		 * Retire zero references now; leave accounting counters intact.
+		 */
+		free_tag_ref_from_utd_entry(tag_ref_entry, utd_entry);
+		put_utd_entry(utd_entry);
+	}
+	/* Legacy process-owned reference lifetime remains unchanged. */
+	spin_unlock_bh(&uid_tag_data_tree_lock);
 	spin_unlock_bh(&sock_tag_list_lock);
 	/*
 	 * Release the sock_fd that was grabbed at tag time.
@@ -2879,11 +2918,43 @@ static int qtudev_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+/* Private opt-in; default legacy process-exit cleanup is unchanged. */
+static long qtudev_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct proc_qtu_data *pqd_entry = file->private_data;
+	int res = 0;
+
+	if (cmd != QTAGUID_SOCKET_OWNED_SESSION)
+		return -ENOTTY;
+	if (arg)
+		return -EINVAL;
+	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID) || !capable(CAP_NET_ADMIN))
+		return -EPERM;
+	if (module_passive || qtu_proc_handling_passive)
+		return -EOPNOTSUPP;
+
+	spin_lock_bh(&sock_tag_list_lock);
+	spin_lock_bh(&uid_tag_data_tree_lock);
+	if (!pqd_entry || pqd_entry->pid != current->tgid)
+		res = -EPERM;
+	else if (!list_empty(&pqd_entry->sock_tag_list))
+		res = -EBUSY;
+	else
+		pqd_entry->socket_owned = true;
+	spin_unlock_bh(&uid_tag_data_tree_lock);
+	spin_unlock_bh(&sock_tag_list_lock);
+	return res;
+}
+
 /*------------------------------------------*/
 static const struct file_operations qtudev_fops = {
 	.owner = THIS_MODULE,
 	.open = qtudev_open,
 	.release = qtudev_release,
+	.unlocked_ioctl = qtudev_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = qtudev_ioctl,
+#endif
 };
 
 static struct miscdevice qtu_device = {
@@ -3017,3 +3088,486 @@ MODULE_ALIAS("ipt_owner");
 MODULE_ALIAS("ip6t_owner");
 MODULE_ALIAS("ipt_qtaguid");
 MODULE_ALIAS("ip6t_qtaguid");
+
+
+/* Separate opt-in ABI: never reinterpret unknown bits in owner revision 1.
+ * Android17 treats missing/overflow socket UIDs as root before owner policy.
+ * Reuse this kernel's real INPUT socket lookup and its reference contract.
+ */
+static bool gta3xlwifi_appid_mt(const struct sk_buff *skb,
+                               struct xt_action_param *par)
+{
+	const struct gta3xlwifi_appid_match *info = par->matchinfo;
+	struct sock *sk;
+	bool referenced = false;
+	uid_t uid = overflowuid;
+	unsigned int appid;
+
+	if (!skb)
+		return false;
+	sk = skb_to_full_sk(skb);
+	if (sk && sk->sk_state == TCP_TIME_WAIT)
+		sk = NULL;
+	if (!sk) {
+		sk = qtaguid_find_sk(skb, par);
+		referenced = sk != NULL;
+	}
+	if (sk)
+		uid = from_kuid_munged(&init_user_ns, sk->sk_uid);
+	if (uid == 65534)
+		uid = 0;
+	appid = uid % GTA3XLWIFI_APPID_USER_OFFSET;
+	if (referenced)
+		sock_gen_put(sk);
+	return appid >= info->minimum && appid <= info->maximum;
+}
+
+static int gta3xlwifi_appid_check(const struct xt_mtchk_param *par)
+{
+	const struct gta3xlwifi_appid_match *info = par->matchinfo;
+
+	if (current_user_ns() != &init_user_ns ||
+	    (par->family != NFPROTO_IPV4 && par->family != NFPROTO_IPV6) ||
+	    info->minimum > info->maximum ||
+	    info->maximum >= GTA3XLWIFI_APPID_USER_OFFSET)
+		return -EINVAL;
+	return 0;
+}
+
+static struct xt_match gta3xlwifi_appid_reg __read_mostly = {
+	.name = GTA3XLWIFI_APPID_MATCH,
+	.revision = 0,
+	.family = NFPROTO_UNSPEC,
+	.hooks = (1 << NF_INET_LOCAL_IN) | (1 << NF_INET_LOCAL_OUT),
+	.match = gta3xlwifi_appid_mt,
+	.checkentry = gta3xlwifi_appid_check,
+	.matchsize = sizeof(struct gta3xlwifi_appid_match),
+	.me = THIS_MODULE,
+};
+
+static int __init gta3xlwifi_appid_init(void)
+{
+	return xt_register_match(&gta3xlwifi_appid_reg);
+}
+
+/* QTAGUID is built in (Kconfig y/n), so this is an independent initcall. */
+module_init(gta3xlwifi_appid_init);
+MODULE_ALIAS("ipt_gta3xlwifi_appid");
+MODULE_ALIAS("ip6t_gta3xlwifi_appid");
+
+/* Match the raw socket-UID semantics used by Android17's xtbpf allow/deny
+ * helpers. No slow socket lookup here: absent/non-full sockets use the actual
+ * overflowuid, and only the appId/core view normalizes default65534 to root.
+ */
+static uid_t gta3xlwifi_raw_socket_uid(const struct sk_buff *skb)
+{
+	struct sock *sk;
+	struct net *net;
+	u32 snapshot;
+
+	if (gta3xlwifi_socket_context_uid(skb, &snapshot))
+		return snapshot;
+	sk = skb_to_full_sk(skb);
+	if (!sk || !sk_fullsock(sk))
+		return overflowuid;
+	net = sock_net(sk);
+	return from_kuid_munged(net->user_ns, sock_net_uid(net, sk));
+}
+
+static bool gta3xlwifi_raw_uid_mt(const struct sk_buff *skb,
+                                struct xt_action_param *par)
+{
+	const struct gta3xlwifi_socket_uid_match *info = par->matchinfo;
+	uid_t uid;
+
+	if (!skb)
+		return false;
+	uid = gta3xlwifi_raw_socket_uid(skb);
+	return uid >= info->minimum && uid <= info->maximum;
+}
+
+static bool gta3xlwifi_raw_appid_mt(const struct sk_buff *skb,
+                                  struct xt_action_param *par)
+{
+	const struct gta3xlwifi_socket_uid_match *info = par->matchinfo;
+	uid_t uid;
+
+	if (!skb)
+		return false;
+	uid = gta3xlwifi_raw_socket_uid(skb);
+	if (uid == 65534)
+		uid = 0;
+	uid %= GTA3XLWIFI_APPID_USER_OFFSET;
+	return uid >= info->minimum && uid <= info->maximum;
+}
+
+static int gta3xlwifi_raw_uid_check(const struct xt_mtchk_param *par)
+{
+	const struct gta3xlwifi_socket_uid_match *info = par->matchinfo;
+
+	if (current_user_ns() != &init_user_ns ||
+	    (par->family != NFPROTO_IPV4 && par->family != NFPROTO_IPV6) ||
+	    info->minimum > info->maximum)
+		return -EINVAL;
+	return 0;
+}
+
+static int gta3xlwifi_raw_appid_check(const struct xt_mtchk_param *par)
+{
+	const struct gta3xlwifi_socket_uid_match *info = par->matchinfo;
+	int result = gta3xlwifi_raw_uid_check(par);
+
+	if (result)
+		return result;
+	return info->maximum < GTA3XLWIFI_APPID_USER_OFFSET ? 0 : -EINVAL;
+}
+
+static struct xt_match gta3xlwifi_raw_uid_reg[] __read_mostly = {
+	{
+		.name = GTA3XLWIFI_RAW_UID_MATCH,
+		.revision = 0,
+		.family = NFPROTO_UNSPEC,
+		.hooks = (1 << NF_INET_LOCAL_IN) | (1 << NF_INET_FORWARD) |
+		         (1 << NF_INET_LOCAL_OUT),
+		.match = gta3xlwifi_raw_uid_mt,
+		.checkentry = gta3xlwifi_raw_uid_check,
+		.matchsize = sizeof(struct gta3xlwifi_socket_uid_match),
+		.me = THIS_MODULE,
+	}, {
+		.name = GTA3XLWIFI_RAW_APPID_MATCH,
+		.revision = 0,
+		.family = NFPROTO_UNSPEC,
+		.hooks = (1 << NF_INET_LOCAL_IN) | (1 << NF_INET_FORWARD) |
+		         (1 << NF_INET_LOCAL_OUT),
+		.match = gta3xlwifi_raw_appid_mt,
+		.checkentry = gta3xlwifi_raw_appid_check,
+		.matchsize = sizeof(struct gta3xlwifi_socket_uid_match),
+		.me = THIS_MODULE,
+	},
+};
+
+static int __init gta3xlwifi_raw_uid_init(void)
+{
+	return xt_register_matches(gta3xlwifi_raw_uid_reg,
+	                          ARRAY_SIZE(gta3xlwifi_raw_uid_reg));
+}
+module_init(gta3xlwifi_raw_uid_init);
+MODULE_ALIAS("ipt_gta3xlwifi_raw_uid");
+MODULE_ALIAS("ip6t_gta3xlwifi_raw_uid");
+MODULE_ALIAS("ipt_gta3xlwifi_raw_appid");
+MODULE_ALIAS("ip6t_gta3xlwifi_raw_appid");
+
+/* Independent A17 LNA protection. The sole backend must put this AFTER actual
+ * ordinary/VPN/IIF decisions and the verified system-DNS exception. This match
+ * invents no DNS identity or exemption and installs no parent rules itself.
+ */
+#include <net/dst.h>
+#include <net/gta3xlwifi_packet.h>
+#include <net/gta3xlwifi_local_network.h>
+#include <uapi/linux/netfilter/gta3xlwifi_local_network.h>
+
+static bool gta3xlwifi_lna_registered;
+u32 gta3xlwifi_lna_packet_features(void)
+{
+    return READ_ONCE(gta3xlwifi_lna_registered) ? GTA3XLWIFI_UID_CAP_LNA_MATCH : 0;
+}
+static bool gta3xlwifi_lna_mt(const struct sk_buff *skb, struct xt_action_param *par)
+{
+    struct gta3xlwifi_packet packet;
+    const struct net_device *device;
+    u32 uid, if_index;
+    bool output;
+    if (!skb || !par || (par->hooknum != NF_INET_LOCAL_IN &&
+                        par->hooknum != NF_INET_LOCAL_OUT))
+        return false;
+    if (!gta3xlwifi_parse_packet(skb, &packet))
+        return false;
+    output = par->hooknum == NF_INET_LOCAL_OUT;
+    if (output) {
+        const struct dst_entry *route = skb_dst(skb);
+        device = route ? route->dev : NULL;
+    } else {
+        device = par->in;
+    }
+    if_index = device ? device->ifindex : 0;
+    uid = gta3xlwifi_raw_socket_uid(skb);
+    if (uid == 65534)
+        uid = 0; /* Exact bpf_traffic_account normalization, NOT receiver UID. */
+    return gta3xlwifi_lna_blocked(uid, if_index, output ? &packet.daddr : &packet.saddr,
+                                  packet.ip_proto, output ? packet.dport : packet.sport);
+}
+static int gta3xlwifi_lna_check(const struct xt_mtchk_param *par)
+{
+    const struct gta3xlwifi_lna_match *info = par->matchinfo;
+    if (current_user_ns() != &init_user_ns || info->reserved ||
+        (par->family != NFPROTO_IPV4 && par->family != NFPROTO_IPV6))
+        return -EINVAL;
+    return 0;
+}
+static struct xt_match gta3xlwifi_lna_reg __read_mostly = {
+    .name = GTA3XLWIFI_LNA_MATCH,
+    .revision = 0,
+    .family = NFPROTO_UNSPEC,
+    .hooks = (1 << NF_INET_LOCAL_IN) | (1 << NF_INET_LOCAL_OUT),
+    .match = gta3xlwifi_lna_mt,
+    .checkentry = gta3xlwifi_lna_check,
+    .matchsize = sizeof(struct gta3xlwifi_lna_match),
+    .me = THIS_MODULE,
+};
+static int __init gta3xlwifi_lna_init(void)
+{
+    int result = xt_register_match(&gta3xlwifi_lna_reg);
+    if (!result)
+        WRITE_ONCE(gta3xlwifi_lna_registered, true);
+    return result;
+}
+module_init(gta3xlwifi_lna_init);
+MODULE_ALIAS("ipt_gta3xlwifi_lna");
+MODULE_ALIAS("ip6t_gta3xlwifi_lna");
+
+/* Socket-aware receive stage. Original caller protects sk lifetime. A17 binds
+ * this actual full socket while evaluating ingress, not an early-demux guess.
+ */
+#include <net/gta3xlwifi_receive.h>
+#include <net/gta3xlwifi_loopback.h>
+#include <net/gta3xlwifi_uid_permissions.h>
+
+static int gta3xlwifi_socket_accounting(const struct sock *sk, u32 *uid, u32 *tag)
+{
+    const struct sock_tag *entry;
+    u32 snapshot_uid, snapshot_tag;
+    if (!sk || !uid || !tag)
+        return -EINVAL;
+    if (READ_ONCE(module_passive))
+        return -EOPNOTSUPP;
+    spin_lock_bh(&sock_tag_list_lock);
+    entry = get_sock_stat_nl(sk);
+    if (!entry) {
+        spin_unlock_bh(&sock_tag_list_lock);
+        return -ENOENT;
+    }
+    snapshot_uid = get_uid_from_tag(entry->tag);
+    snapshot_tag = get_atag_from_tag(entry->tag) >> 32;
+    spin_unlock_bh(&sock_tag_list_lock);
+    *uid = snapshot_uid;
+    *tag = snapshot_tag;
+    return 0;
+}
+
+/* UID/app accounting uses the SAME socket/tag sample as the policy decision.
+ * Receive DROP is counted, output DROP is not. Capacity/identity loss never
+ * changes the security verdict and is exposed by the real store loss fields.
+ */
+#include <net/gta3xlwifi_packet_stats.h>
+static void gta3xlwifi_account_packet(struct sock *sk,struct sk_buff *skb,
+                                      u32 uid,u32 stats_uid,u32 tag,
+                                      int metadata,bool output)
+{
+    if(metadata==-ENOENT){stats_uid=uid;tag=0;}
+    else if(metadata){gta3xlwifi_packet_stats_lost();return;}
+    if(stats_uid==1051&&tag==0xffffff82U)stats_uid=uid;
+    gta3xlwifi_packet_stats_record(sk,skb,stats_uid,tag,
+                                  skb->dev?skb->dev->ifindex:0,output);
+}
+
+u32 gta3xlwifi_receive_features(void)
+{
+    return GTA3XLWIFI_UID_CAP_LNA_RECEIVE;
+}
+
+int gta3xlwifi_receive_policy(struct sock *sk, struct sk_buff *skb)
+{
+    struct gta3xlwifi_packet packet;
+    struct net *net;
+    u32 uid, stats_uid=0, tag=0, if_index;
+    int result = 0, metadata;
+    /* Same full-inet-socket applicability as the modern cgroup wrapper. */
+    if (!sk || !skb || !sk_fullsock(sk) ||
+        (sk->sk_family != AF_INET && sk->sk_family != AF_INET6))
+        return 0;
+    /* tcp_v6_rcv() runs this filter while skb->dev is the receiving device, then
+     * clears skb->dev and tcp_v6_do_rcv() runs it again for the same segment. A17's
+     * cgroup ingress program evaluates an IPv6 TCP segment once; the first pass has
+     * already decided and accounted it on its real interface. Ignore the
+     * device-less repeat so it is neither re-decided nor accounted on ifindex 0.
+     */
+    if (!skb->dev && sk->sk_protocol == IPPROTO_TCP &&
+        skb->protocol == htons(ETH_P_IPV6))
+        return 0;
+    /* synchronize_net() is synchronize_rcu() in this exact4.4 tree. Keep the
+     * entire decision in its reader section, including DNS metadata and parse.
+     * HOLD/close cannot complete while a reader that saw the old gate is live.
+     */
+    rcu_read_lock();
+    /* Ingress is accounted even when the private gate drops it. Sample once
+     * inside the RCU lifetime; retain the gate's original EPERM priority.
+     */
+    net = sock_net(sk);
+    uid = from_kuid_munged(net->user_ns, sock_net_uid(net, sk));
+    if (uid == 65534)
+        uid = 0;
+    metadata = gta3xlwifi_socket_accounting(sk, &stats_uid, &tag);
+    if (gta3xlwifi_netpolicy_held()) {
+        result = -EPERM;
+        goto out;
+    }
+    if (metadata && metadata != -ENOENT) {
+        result = metadata;
+        goto out;
+    }
+    /* Ordinary owner DROP applies even to DNS and when the LNA parser fails.
+     * The private evaluator binds the actual socket and reuses this UID sample;
+     * it cannot free/steal skb. Only the original receive caller owns the skb.
+     */
+    result = gta3xlwifi_socket_table_policy_meta(sk, skb, false, uid,
+                       !metadata && stats_uid == 1051 && tag == 0xffffff82U);
+    if (result)
+        goto out;
+    if (!gta3xlwifi_parse_packet(skb, &packet))
+        goto out;
+    /* Actual A17 TAG_SYSTEM_DNS +AID_DNS. UID/process identity alone is never
+     * a DNS exemption. Tag values are copied under the real qtaguid tree lock.
+     */
+    if (!metadata && stats_uid == 1051 && tag == 0xffffff82U)
+        goto out;
+    if_index = skb->dev ? skb->dev->ifindex : 0;
+    if (gta3xlwifi_lna_blocked(uid, if_index, &packet.saddr,
+                               packet.ip_proto, packet.sport))
+        result = -EPERM;
+out:
+    gta3xlwifi_account_packet(sk,skb,uid,stats_uid,tag,metadata,false);
+    rcu_read_unlock();
+    return result;
+}
+
+/* Post-routing output uses the supplied full socket, not skb->sk or an
+ * INPUT-only tuple lookup. Borrowed socket is protected by the output caller.
+ * Keep policy in the shared RCU drain domain, including all metadata reads.
+ */
+u32 gta3xlwifi_egress_features(void)
+{
+    return GTA3XLWIFI_UID_CAP_LNA_EGRESS;
+}
+
+int gta3xlwifi_egress_policy(struct sock *sk, struct sk_buff *skb)
+{
+    struct gta3xlwifi_packet packet;
+    struct net *net;
+    u32 uid=0, stats_uid=0, tag=0, if_index;
+    int result = 0, metadata=-EAGAIN;
+    if (!sk || !skb || !sk_fullsock(sk) ||
+        (sk->sk_family != AF_INET && sk->sk_family != AF_INET6))
+        return 0;
+    rcu_read_lock();
+    if (gta3xlwifi_netpolicy_held()) {
+        result = -EPERM;
+        goto out;
+    }
+    net = sock_net(sk);
+    uid = from_kuid_munged(net->user_ns, sock_net_uid(net, sk));
+    if (uid == 65534)
+        uid = 0;
+    metadata = gta3xlwifi_socket_accounting(sk, &stats_uid, &tag);
+    if (metadata && metadata != -ENOENT) {
+        result = metadata;
+        goto out;
+    }
+    /* Exact A17 statsUid fallback when no tag record exists. This is the
+     * supplied SOCKET uid, never the current process uid. A present tag record
+     * overrides it, including when that record belongs to a different stats UID.
+     */
+    if (metadata == -ENOENT) {
+        stats_uid = uid;
+        tag = 0;
+    }
+    if (stats_uid == 1029)
+        goto out;
+    /* A17: CLAT bypass precedes owner policy; owner DROP precedes parser-gated
+     * loopback/LNA and cannot be undone by the system-DNS LNA exemption.
+     */
+    result = gta3xlwifi_socket_table_policy_meta(sk, skb, true, uid,
+                       !metadata && stats_uid == 1051 && tag == 0xffffff82U);
+    if (result)
+        goto out;
+    if (!gta3xlwifi_parse_packet(skb, &packet))
+        goto out;
+    if_index = skb->dev ? skb->dev->ifindex : 0;
+    /* DNS exempts LNA only; A17 checks loopback before its DNS LNA exception. */
+    if (gta3xlwifi_loopback_blocked(net, if_index, uid, &packet)) {
+        result = -EPERM;
+        goto out;
+    }
+    if (!metadata && stats_uid == 1051 && tag == 0xffffff82U)
+        goto out;
+    /* ip_output/ip6_output set dev before POST_ROUTING, matching the modern
+     * cgroup context. Never substitute a stale skb owner or skb_iif.
+     */
+
+    if (gta3xlwifi_lna_blocked(uid, if_index, &packet.daddr,
+                               packet.ip_proto, packet.dport))
+        result = -EPERM;
+out:
+    /* A17 excludes dropped output and all statsUID CLAT output. The original
+     * outer output wrapper separately retains the real interface DROP UNDO.
+     */
+    if(!result&&stats_uid!=1029)
+        gta3xlwifi_account_packet(sk,skb,uid,stats_uid,tag,metadata,true);
+    rcu_read_unlock();
+    return result;
+}
+
+/* Real A17 interface-XT counter producer. Existing qtaguid counters are separate.
+ * No producer rule is installed by registering this match. Full source hookup
+ * and matching egress-policy UNDO are required before accounting readiness.
+ */
+#include <net/gta3xlwifi_iface_stats.h>
+static bool gta3xlwifi_iface_registered;
+u32 gta3xlwifi_iface_stats_features(void)
+{
+    return READ_ONCE(gta3xlwifi_iface_registered)?
+        GTA3XLWIFI_UID_CAP_IFACE_STATS|gta3xlwifi_iface_egress_features()|gta3xlwifi_iface_names_features():0;
+}
+EXPORT_SYMBOL_GPL(gta3xlwifi_iface_stats_features);
+static bool gta3xlwifi_iface_mt(const struct sk_buff *skb,struct xt_action_param *par)
+{
+    const struct gta3xlwifi_iface_stats_match *info=par->matchinfo;
+    const struct net_device *device=info->output?par->out:par->in;
+    if(info->output){
+        struct sock *sk=skb_to_full_sk(skb);
+        if(sk&&sk_fullsock(sk)){
+            struct net *net=sock_net(sk);
+            u32 uid=from_kuid_munged(net->user_ns,sock_net_uid(net,sk));
+            if(uid==1000){
+                u32 stats_uid,tag;
+                int metadata=gta3xlwifi_socket_accounting(sk,&stats_uid,&tag);
+                if(!metadata&&stats_uid==1029)return false; /* Exact A17 CLAT NOMATCH. */
+                if(metadata&&metadata!=-ENOENT){gta3xlwifi_iface_lost();return false;}
+            }
+        }
+    }
+    gta3xlwifi_iface_account(skb,device?device->ifindex:0,info->output,false);
+    return true; /* Counter effect only, never consumes/drops a packet. */
+}
+static int gta3xlwifi_iface_check(const struct xt_mtchk_param *par)
+{
+    const struct gta3xlwifi_iface_stats_match *info=par->matchinfo;
+    unsigned int hook;
+    if(current_user_ns()!=&init_user_ns||info->reserved||info->output>1||
+       (par->family!=NFPROTO_IPV4&&par->family!=NFPROTO_IPV6))return -EINVAL;
+    hook=info->output?NF_INET_POST_ROUTING:NF_INET_PRE_ROUTING;
+    if(strcmp(par->table,info->output?"mangle":"raw")||par->hook_mask&~(1U<<hook))return -EINVAL;
+    return 0;
+}
+static struct xt_match gta3xlwifi_iface_reg __read_mostly={
+    .name=GTA3XLWIFI_IFACE_STATS_MATCH,.revision=0,.family=NFPROTO_UNSPEC,
+    .hooks=(1<<NF_INET_PRE_ROUTING)|(1<<NF_INET_POST_ROUTING),
+    .match=gta3xlwifi_iface_mt,.checkentry=gta3xlwifi_iface_check,
+    .matchsize=sizeof(struct gta3xlwifi_iface_stats_match),.me=THIS_MODULE,
+};
+static int __init gta3xlwifi_iface_init(void)
+{
+    int result=xt_register_match(&gta3xlwifi_iface_reg);
+    if(!result)WRITE_ONCE(gta3xlwifi_iface_registered,true);
+    return result;
+}
+module_init(gta3xlwifi_iface_init);

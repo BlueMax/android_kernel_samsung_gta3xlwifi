@@ -435,6 +435,12 @@ struct ring_buffer;
 /**
  * struct perf_event - performance event kernel representation:
  */
+/* Internal LSM operation categories, matching modern perf security. */
+#define PERF_SECURITY_OPEN 0
+#define PERF_SECURITY_CPU 1
+#define PERF_SECURITY_KERNEL 2
+#define PERF_SECURITY_TRACEPOINT 3
+
 struct perf_event {
 #ifdef CONFIG_PERF_EVENTS
 	/*
@@ -586,6 +592,8 @@ struct perf_event {
 #ifdef CONFIG_SEC_KWATCHER
 	int used_in_kwatcher;
 #endif
+	/* Single-owner legacy LSM blob, allocated before event publication. */
+	void *security;
 #endif /* CONFIG_PERF_EVENTS */
 };
 

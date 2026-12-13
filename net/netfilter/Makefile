@@ -157,6 +157,7 @@ obj-$(CONFIG_NETFILTER_XT_MATCH_PHYSDEV) += xt_physdev.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_PKTTYPE) += xt_pkttype.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_POLICY) += xt_policy.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += xt_qtaguid_print.o xt_qtaguid.o
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_netpolicy.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_ONESHOT) += xt_oneshot.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_QUOTA) += xt_quota.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_QUOTA2) += xt_quota2.o
@@ -184,3 +185,22 @@ obj-$(CONFIG_MODEM_IF_LEGACY_QOS) += xt_PRIO.o
 obj-$(CONFIG_MODEM_IF_QOS) += xt_PRIO.o
 
 obj-$(CONFIG_NF_HISTORY) += nf_history.o
+
+# Private A17 packet-exemption predicate; QTAGUID is a builtin y/n dependency.
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_owner_skip.o
+
+# Private referenced socket peer identity helper; no packet hook or policy.
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_socket_peer.o
+
+# Private real UID permission image and inet creation checks.
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_uid_permissions.o
+
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_local_network.o
+
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_packet.o
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_loopback.o
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_socket_tables.o
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_ingress.o
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_iface_stats.o
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_packet_stats.o
+obj-$(CONFIG_NETFILTER_XT_MATCH_QTAGUID) += gta3xlwifi_runtime_policy.o

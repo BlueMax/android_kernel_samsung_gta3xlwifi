@@ -128,4 +128,10 @@ struct key_security_struct {
 
 extern unsigned int selinux_checkreqprot;
 
+#ifdef CONFIG_PERF_EVENTS
+struct perf_event_security_struct {
+	u32 sid;
+};
+#endif
+
 #endif /* _SELINUX_OBJSEC_H_ */
